@@ -33,15 +33,51 @@ def _factory() -> FakeChatModelFactory:
     return factory
 
 
+# ``JobRun`` is inserted as ``pending`` and only then flipped to ``running``
+# by the processor, so a poll right after the 202 can legitimately observe
+# ``pending``.  Wait on the terminal whitelist, never on the event vocabulary.
+_TERMINAL_RUN_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
+
+
 async def _wait_for_run(client) -> dict:
     for _ in range(80):
         response = client.get("/runs", headers=HEADERS)
         assert response.status_code == 200
         items = response.json().get("items", [])
-        if items and items[0]["status"] not in ("queued", "running", "retry_scheduled"):
+        if items and items[0]["status"] in _TERMINAL_RUN_STATUSES:
             return items[0]
         await asyncio.sleep(0.1)
     raise AssertionError("the Bloom run did not finish in time")
+
+
+class _StubResponse:
+    status_code = 200
+
+    def __init__(self, status: str) -> None:
+        self._status = status
+
+    def json(self) -> dict:
+        return {"items": [{"status": self._status, "run_id": "run-1"}]}
+
+
+class _StubRunsClient:
+    """Serves one scripted status per ``GET /runs`` call."""
+
+    def __init__(self, *statuses: str) -> None:
+        self._statuses = list(statuses)
+
+    def get(self, path: str, headers: dict | None = None) -> _StubResponse:
+        assert path == "/runs"
+        status = self._statuses.pop(0) if len(self._statuses) > 1 else self._statuses[0]
+        return _StubResponse(status)
+
+
+@pytest.mark.example("data_pipeline_events")
+async def test_wait_for_run_waits_through_pending() -> None:
+    """Regression: the first poll sees ``pending`` before the processor starts."""
+
+    run = await _wait_for_run(_StubRunsClient("pending", "running", "succeeded"))
+    assert run["status"] == "succeeded"
 
 
 @pytest.mark.example("data_pipeline_events")
